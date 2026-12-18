@@ -25,7 +25,9 @@ CATEGORIES = {
     "govt": {
         "label": "🏛️ সরকারি চাকরি",
         "feeds": [
-            "https://news.google.com/rss/search?q=" + urllib.parse.quote("সরকারি চাকরি সার্কুলার OR নিয়োগ বিজ্ঞপ্তি") + "&hl=bn&gl=BD&ceid=BD:bn"
+            "https://bdgovtjob.net/feed/",
+            "https://www.jobcircularbd.com/feed/",
+            "https://news.google.com/rss/search?q=" + urllib.parse.quote("সরকারি চাকরি নিয়োগ বিজ্ঞপ্তি সার্কুলার") + "&hl=bn&gl=BD&ceid=BD:bn"
         ]
     },
     "private": {
@@ -37,13 +39,13 @@ CATEGORIES = {
     "bank": {
         "label": "🏦 ব্যাংক জব",
         "feeds": [
-            "https://news.google.com/rss/search?q=" + urllib.parse.quote("ব্যাংক চাকরি OR বাংলাদেশ ব্যাংক নিয়োগ") + "&hl=bn&gl=BD&ceid=BD:bn"
+            "https://news.google.com/rss/search?q=" + urllib.parse.quote("ব্যাংক চাকরি নিয়োগ বিজ্ঞপ্তি OR বাংলাদেশ ব্যাংক নিয়োগ") + "&hl=bn&gl=BD&ceid=BD:bn"
         ]
     },
     "teacher": {
         "label": "🎓 শিক্ষক নিয়োগ ও বিসিএস",
         "feeds": [
-            "https://news.google.com/rss/search?q=" + urllib.parse.quote("NTRCA OR প্রাইমারি শিক্ষক নিয়োগ OR বিসিএস সার্কুলার") + "&hl=bn&gl=BD&ceid=BD:bn"
+            "https://news.google.com/rss/search?q=" + urllib.parse.quote("NTRCA নিয়োগ বিজ্ঞপ্তি OR প্রাইমারি শিক্ষক নিয়োগ OR বিসিএস সার্কুলার") + "&hl=bn&gl=BD&ceid=BD:bn"
         ]
     },
     "portal": {
@@ -64,6 +66,12 @@ HIGH_PRIORITY_KEYWORDS = [
     "বিজিবি", "bgb", "আনসার", "ফায়ার সার্ভিস", "সেনাবাহিনী", "নৌবাহিনী", "বিমান বাহিনী",
     "কর অঞ্চল", "কাস্টমস", "আয়কর", "নির্বাচন কমিশন", "বিদ্যুৎ উন্নয়ন", "পেট্রোবাংলা", "ব্যাংক নিয়োগ",
     "ব্র্যাক", "brac", "আশা", "বসুন্ধরা", "প্রাণ", "আকিজ", "স্কয়ার", "স্কয়ার", "গ্রামীণফোন", "বিকাশ"
+]
+
+# সাধারণ নিউজ বাদ দেওয়ার জন্য কী-ওয়ার্ড
+NOISE_NEWS_KEYWORDS = [
+    "জানালেন", "বললেন", "বদলি", "আন্দোলন", "মামলা", "রিট", "স্থগিত",
+    "দাবি", "বিক্ষোভ", "কবে", "হতে পারে", "সিদ্ধান্ত", "বৈঠক", "ফলাফল", "রেজাল্ট"
 ]
 
 IGNORED_DOMAINS = [
@@ -156,6 +164,30 @@ def send_telegram_pdf(chat_id, pdf_bytes, title, silent=True):
         requests.post(tg_url, data=data, files=files, timeout=30)
     except Exception as e:
         print(f"PDF পাঠাতে সমস্যা ({chat_id}): {e}")
+
+def is_actual_circular(title, link):
+    """গুগল নিউজ থেকে অপ্রয়োজনীয় সাধারণ খবর বাদ দেয়"""
+    if "news.google.com" not in link:
+        return True
+    t_lower = title.lower()
+    if any(noise in t_lower for noise in NOISE_NEWS_KEYWORDS):
+        return False
+    must_have = ["নিয়োগ", "নিয়োগ", "সার্কুলার", "বিজ্ঞপ্তি", "পদে", "চাকরি", "circular", "recruitment", "job"]
+    return any(k in t_lower for k in must_have)
+
+def is_similar_title(title, existing_titles):
+    """একই বিষয়ের ডুপ্লিকেট নিউজ আটকায়"""
+    words = set(re.findall(r"[\w\u0980-\u09FF]{3,}", title.lower()))
+    if not words:
+        return False
+    for prev in existing_titles:
+        prev_words = set(re.findall(r"[\w\u0980-\u09FF]{3,}", prev.lower()))
+        if not prev_words:
+            continue
+        overlap = len(words & prev_words) / min(len(words), len(prev_words))
+        if overlap >= 0.55:
+            return True
+    return False
 
 def is_high_priority(title, vacancies):
     if any(k in title.lower() for k in HIGH_PRIORITY_KEYWORDS):
@@ -288,7 +320,7 @@ def format_job_message(job):
     return msg
 
 def send_latest_jobs_to_user(chat_id, prefs):
-    """বাটনে ক্লিক করলে সাথে সাথে ইউজারের পছন্দের লেটেস্ট ৫টি জব পাঠায়"""
+    """প্রতিটি সিলেক্ট করা ক্যাটাগরি থেকে সমানভাবে সর্বোচ্চ ১০টি লেটেস্ট সার্কুলার পাঠায়"""
     selected_cats = prefs.get("categories", [])
     if not selected_cats:
         send_telegram_message(chat_id, "⚠️ আপনি কোনো ক্যাটাগরি সিলেক্ট করেননি! উপরের বাটন থেকে অন্তত ১টি ক্যাটাগরি অন (✅) করুন।")
@@ -296,18 +328,24 @@ def send_latest_jobs_to_user(chat_id, prefs):
 
     send_telegram_message(chat_id, "⏳ আপনার পছন্দের ক্যাটাগরি অনুযায়ী লেটেস্ট সার্কুলার খোঁজা হচ্ছে, কয়েক সেকেন্ড অপেক্ষা করুন...")
     found_jobs = []
+    seen_links = set()
+    seen_titles = []
+    per_cat_limit = max(2, 10 // len(selected_cats))
 
     for cat_key in selected_cats:
         cat_info = CATEGORIES.get(cat_key)
         if not cat_info:
             continue
+        cat_count = 0
         for feed_url in cat_info["feeds"]:
             try:
                 feed = feedparser.parse(feed_url)
-                for entry in feed.entries[:4]:
+                for entry in feed.entries[:6]:
                     link = entry.get("link", "").strip()
                     title = entry.get("title", "নতুন সার্কুলার").strip()
-                    if not link:
+                    if not link or link in seen_links:
+                        continue
+                    if not is_actual_circular(title, link) or is_similar_title(title, seen_titles):
                         continue
 
                     apply_link, pdf_link, vacancies, deadline = extract_details(link)
@@ -322,21 +360,24 @@ def send_latest_jobs_to_user(chat_id, prefs):
                         "apply_link": apply_link, "pdf_link": pdf_link,
                         "vacancies": vacancies, "deadline": deadline
                     })
-                    if len(found_jobs) >= 5:
+                    seen_links.add(link)
+                    seen_titles.append(title)
+                    cat_count += 1
+                    if cat_count >= per_cat_limit or len(found_jobs) >= 10:
                         break
             except Exception as e:
                 print(f"ইনস্ট্যান্ট ফেচ সমস্যা ({cat_key}): {e}")
-            if len(found_jobs) >= 5:
+            if cat_count >= per_cat_limit or len(found_jobs) >= 10:
                 break
-        if len(found_jobs) >= 5:
+        if len(found_jobs) >= 10:
             break
 
     if not found_jobs:
-        send_telegram_message(chat_id, "😔 এই মুহূর্তে আপনার ফিল্টার অনুযায়ী কোনো সার্কুলার পাওয়া যায়নি। 'শুধু বড় ও গুরুত্বপূর্ণ সার্কুলার' অপশনটি অফ করে অথবা আরও ক্যাটাগরি অন করে আবার চেষ্টা করুন।")
+        send_telegram_message(chat_id, "😔 এই মুহূর্তে আপনার ফিল্টার অনুযায়ী কোনো সার্কুলার পাওয়া যায়নি। 'শুধু বড় ও গুরুত্বপূর্ণ সার্কুলার' অপশনটি অফ করে আবার চেষ্টা করুন।")
         return
 
     found_jobs.sort(key=lambda x: x["priority"], reverse=True)
-    for job in found_jobs[:5]:
+    for job in found_jobs[:10]:
         send_telegram_message(chat_id, format_job_message(job), silent=False)
         if job["pdf_link"] and job["pdf_link"].lower().endswith(".pdf"):
             try:
@@ -360,6 +401,7 @@ def check_and_send_jobs():
 
             is_first_run = len(seen) == 0
             new_jobs = []
+            batch_titles = []
 
             for cat_key, cat_info in CATEGORIES.items():
                 for feed_url in cat_info["feeds"]:
@@ -370,6 +412,9 @@ def check_and_send_jobs():
                             link = entry.get("link", "").strip()
                             title = entry.get("title", "নতুন সার্কুলার").strip()
                             if not link or link in seen:
+                                continue
+                            if not is_actual_circular(title, link) or is_similar_title(title, batch_titles):
+                                seen.add(link)
                                 continue
 
                             apply_link, pdf_link, vacancies, deadline = extract_details(link)
@@ -391,6 +436,7 @@ def check_and_send_jobs():
                                 "pdf_bytes": pdf_bytes, "vacancies": vacancies, "deadline": deadline
                             })
                             seen.add(link)
+                            batch_titles.append(title)
                     except Exception as e:
                         print(f"{cat_key} ফিড সমস্যা: {e}")
 
