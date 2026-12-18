@@ -5,6 +5,7 @@ import json
 import time
 import threading
 import urllib.parse
+from datetime import datetime, date
 import requests
 import feedparser
 import cloudscraper
@@ -83,6 +84,21 @@ TRUSTED_APPLY_DOMAINS = [
     "career.", "apply.", "recruitment.", "erecruitment.", "jobs."
 ]
 
+MONTH_MAP = {
+    "january": 1, "jan": 1, "জানুয়ারি": 1, "জানুয়ারি": 1, "জানুয়ারী": 1, "জানুয়ারী": 1,
+    "february": 2, "feb": 2, "ফেব্রুয়ারি": 2, "ফেব্রুয়ারি": 2, "ফেব্রুয়ারী": 2, "ফেব্রুয়ারী": 2,
+    "march": 3, "mar": 3, "মার্চ": 3,
+    "april": 4, "apr": 4, "এপ্রিল": 4,
+    "may": 5, "মে": 5,
+    "june": 6, "jun": 6, "জুন": 6,
+    "july": 7, "jul": 7, "জুলাই": 7,
+    "august": 8, "aug": 8, "আগস্ট": 8, "অগাস্ট": 8,
+    "september": 9, "sep": 9, "sept": 9, "সেপ্টেম্বর": 9,
+    "october": 10, "oct": 10, "অক্টোবর": 10,
+    "november": 11, "nov": 11, "নভেম্বর": 11,
+    "december": 12, "dec": 12, "ডিসেম্বর": 12
+}
+
 app = Flask(__name__)
 
 @app.route("/")
@@ -95,6 +111,9 @@ def run_web():
 
 def bn_to_en_digits(text):
     return text.translate(str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789"))
+
+def en_to_bn_digits(text):
+    return str(text).translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
 
 def load_json(filepath, default):
     with file_lock:
@@ -120,12 +139,12 @@ def default_user_prefs():
     }
 
 def set_bot_commands():
-    """টেলিগ্রামে স্থায়ী Menu বাটন সেট করে"""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/setMyCommands"
     commands = [
         {"command": "start", "description": "বট শুরু করুন ও কন্ট্রোল মেনু খুলুন"},
         {"command": "menu", "description": "ক্যাটাগরি ও নোটিফিকেশন সেটিংস"},
-        {"command": "latest", "description": "এখনই লেটেস্ট জব দেখুন"},
+        {"command": "latest", "description": "সিলেক্ট করা ক্যাটাগরির লেটেস্ট জব"},
+        {"command": "deadline", "description": "ডেডলাইন কাছাকাছি থাকা জব দেখুন"},
         {"command": "stop", "description": "সব জব অ্যালার্ট বন্ধ/চালু করুন"}
     ]
     try:
@@ -134,11 +153,11 @@ def set_bot_commands():
         print(f"কমান্ড সেট করতে সমস্যা: {e}")
 
 def main_reply_keyboard():
-    """চ্যাটের নিচে সবসময় দৃশ্যমান কন্ট্রোল বাটন"""
     return {
         "keyboard": [
             [{"text": "⚙️ ক্যাটাগরি ও সেটিংস"}, {"text": "🔍 লেটেস্ট জব দেখুন"}],
-            [{"text": "⏸️ অ্যালার্ট বন্ধ/চালু"}, {"text": "❌ মেনু হাইড করুন"}]
+            [{"text": "⏳ ডেডলাইন কাছাকাছি"}, {"text": "⏸️ অ্যালার্ট বন্ধ/চালু"}],
+            [{"text": "❌ মেনু হাইড করুন"}]
         ],
         "resize_keyboard": True,
         "is_persistent": True
@@ -159,7 +178,10 @@ def build_settings_keyboard(prefs):
     act_status = "🟢 চালু আছে" if prefs.get("active", True) else "🔴 বন্ধ আছে"
     keyboard.append([{"text": f"অটো জব অ্যালার্ট: {act_status}", "callback_data": "toggle_active"}])
 
-    keyboard.append([{"text": "🔍 এখনই লেটেস্ট জব দেখুন", "callback_data": "fetch_now"}])
+    keyboard.append([
+        {"text": "🔍 লেটেস্ট জব", "callback_data": "fetch_now"},
+        {"text": "⏳ ডেডলাইন কাছাকাছি", "callback_data": "fetch_deadline"}
+    ])
     return {"inline_keyboard": keyboard}
 
 def send_telegram_message(chat_id, message, silent=False, reply_markup=None):
@@ -191,6 +213,40 @@ def send_telegram_pdf(chat_id, pdf_bytes, title, silent=True):
         requests.post(tg_url, data=data, files=files, timeout=30)
     except Exception as e:
         print(f"PDF পাঠাতে সমস্যা ({chat_id}): {e}")
+
+def parse_deadline_date(deadline_str):
+    """বাংলা বা ইংরেজি ডেডলাইন টেক্সট থেকে তারিখ (date) বের করে"""
+    if not deadline_str:
+        return None
+    text = bn_to_en_digits(deadline_str).lower().replace(",", " ")
+
+    # ১. DD/MM/YYYY বা DD-MM-YYYY বা DD.MM.YYYY
+    m = re.search(r"(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})", text)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y < 100:
+            y += 2000
+        try:
+            return date(y, mo, d)
+        except ValueError:
+            pass
+
+    # ২. DD Month YYYY অথবা Month DD YYYY
+    for m_name, m_num in MONTH_MAP.items():
+        if m_name in text:
+            m1 = re.search(rf"(\d{{1,2}})\s+{re.escape(m_name)}\s+(\d{{4}})", text)
+            if m1:
+                try:
+                    return date(int(m1.group(2)), m_num, int(m1.group(1)))
+                except ValueError:
+                    pass
+            m2 = re.search(rf"{re.escape(m_name)}\s+(\d{{1,2}})\s+(\d{{4}})", text)
+            if m2:
+                try:
+                    return date(int(m2.group(2)), m_num, int(m2.group(1)))
+                except ValueError:
+                    pass
+    return None
 
 def is_actual_circular(title, link):
     if "news.google.com" not in link:
@@ -329,10 +385,19 @@ def extract_details(url):
         print(f"স্ক্র্যাপ সমস্যা ({url}): {e}")
     return valid_apply_link, pdf_link, vacancies, deadline
 
-def format_job_message(job):
+def format_job_message(job, days_left=None):
     safe_title = html.escape(job["title"])
+    urgency = ""
+    if days_left is not None:
+        if days_left == 0:
+            urgency = "⏳ 🔥 <b>[আজই আবেদনের শেষ দিন!]</b>\n"
+        elif days_left == 1:
+            urgency = "⏳ ⚠️ <b>[বাকি আছে মাত্র ১ দিন!]</b>\n"
+        else:
+            urgency = f"⏳ ⚠️ <b>[ডেডলাইন কাছাকাছি — বাকি {en_to_bn_digits(days_left)} দিন]</b>\n"
+
     header = f"🚨 🔥 <b>[গুরুত্বপূর্ণ ও বড় সার্কুলার]</b>\n<b>{job['cat_label']}</b>" if job["priority"] else f"<b>{job['cat_label']}</b>"
-    msg = f"{header}\n\n📌 {safe_title}\n"
+    msg = f"{urgency}{header}\n\n📌 {safe_title}\n"
     if job["deadline"]:
         msg += f"⏰ <b>আবেদনের শেষ তারিখ:</b> {html.escape(job['deadline'])}\n"
     if job["vacancies"]:
@@ -345,12 +410,15 @@ def format_job_message(job):
     return msg
 
 def send_latest_jobs_to_user(chat_id, prefs):
+    """শুধুমাত্র ইউজারের সিলেক্ট করা ক্যাটাগরি থেকে লেটেস্ট জব পাঠায়"""
     selected_cats = prefs.get("categories", [])
     if not selected_cats:
         send_telegram_message(chat_id, "⚠️ আপনি কোনো ক্যাটাগরি সিলেক্ট করেননি! <b>⚙️ ক্যাটাগরি ও সেটিংস</b> থেকে অন্তত ১টি ক্যাটাগরি অন (✅) করুন।")
         return
 
-    send_telegram_message(chat_id, "⏳ আপনার পছন্দের ক্যাটাগরি অনুযায়ী লেটেস্ট সার্কুলার খোঁজা হচ্ছে, কয়েক সেকেন্ড অপেক্ষা করুন...")
+    cat_names = ", ".join(CATEGORIES[c]["label"] for c in selected_cats if c in CATEGORIES)
+    send_telegram_message(chat_id, f"⏳ আপনার সিলেক্ট করা ক্যাটাগরি ({cat_names}) থেকে লেটেস্ট সার্কুলার খোঁজা হচ্ছে...")
+
     found_jobs = []
     seen_links = set()
     seen_titles = []
@@ -410,6 +478,74 @@ def send_latest_jobs_to_user(chat_id, prefs):
                     send_telegram_pdf(chat_id, p_res.content, job["title"], silent=True)
             except Exception:
                 pass
+        time.sleep(1)
+
+def send_upcoming_deadline_jobs(chat_id, prefs):
+    """যে জবগুলোর ডেডলাইন আগামী ১০ দিনের মধ্যে শেষ হয়ে যাবে সেগুলো আলাদা করে দেখায়"""
+    selected_cats = prefs.get("categories", [])
+    if not selected_cats:
+        send_telegram_message(chat_id, "⚠️ আপনি কোনো ক্যাটাগরি সিলেক্ট করেননি! <b>⚙️ ক্যাটাগরি ও সেটিংস</b> থেকে অন্তত ১টি ক্যাটাগরি অন (✅) করুন।")
+        return
+
+    send_telegram_message(chat_id, "⏳ আপনার ক্যাটাগরি অনুযায়ী <b>ডেডলাইন কাছাকাছি</b> (আগামী ১০ দিনের মধ্যে শেষ হবে) এমন চাকরিগুলো খোঁজা হচ্ছে...")
+
+    today = date.today()
+    urgent_jobs = []
+    seen_links = set()
+
+    # পোর্টাল ফিডগুলোতে ডেডলাইন সবচেয়ে ভালোভাবে পাওয়া যায়
+    feeds_to_check = []
+    for cat_key in selected_cats:
+        cat_info = CATEGORIES.get(cat_key)
+        if cat_info:
+            for f_url in cat_info["feeds"]:
+                if "news.google.com" not in f_url:
+                    feeds_to_check.append((cat_key, cat_info["label"], f_url))
+
+    # যদি ইউজার শুধু গুগল নিউজভিত্তিক ক্যাটাগরি সিলেক্ট করে থাকে, তবে জব পোর্টাল থেকেও চেক করবে
+    if not feeds_to_check:
+        for f_url in CATEGORIES["portal"]["feeds"]:
+            feeds_to_check.append(("portal", CATEGORIES["portal"]["label"], f_url))
+
+    for cat_key, cat_label, feed_url in feeds_to_check:
+        try:
+            feed = feedparser.parse(feed_url)
+            for entry in feed.entries[:12]:
+                link = entry.get("link", "").strip()
+                title = entry.get("title", "নতুন সার্কুলার").strip()
+                if not link or link in seen_links:
+                    continue
+                seen_links.add(link)
+
+                apply_link, pdf_link, vacancies, deadline = extract_details(link)
+                if not deadline:
+                    continue
+
+                d_date = parse_deadline_date(deadline)
+                if not d_date:
+                    continue
+
+                days_left = (d_date - today).days
+                if 0 <= days_left <= 10:
+                    high_priority = is_high_priority(title, vacancies)
+                    urgent_jobs.append({
+                        "cat_key": cat_key, "cat_label": cat_label,
+                        "priority": high_priority, "title": title, "link": link,
+                        "apply_link": apply_link, "pdf_link": pdf_link,
+                        "vacancies": vacancies, "deadline": deadline,
+                        "days_left": days_left
+                    })
+        except Exception as e:
+            print(f"ডেডলাইন চেক সমস্যা: {e}")
+
+    if not urgent_jobs:
+        send_telegram_message(chat_id, "✅ আগামী ১০ দিনের মধ্যে ডেডলাইন শেষ হবে এমন কোনো সার্কুলার এই মুহূর্তে পাওয়া যায়নি।")
+        return
+
+    # সবচেয়ে কম সময় বাকি থাকা জব সবার আগে দেখাবে
+    urgent_jobs.sort(key=lambda x: x["days_left"])
+    for job in urgent_jobs[:8]:
+        send_telegram_message(chat_id, format_job_message(job, days_left=job["days_left"]), silent=False)
         time.sleep(1)
 
 def check_and_send_jobs():
@@ -545,6 +681,9 @@ def poll_telegram():
                         elif text_lower == "/latest" or text == "🔍 লেটেস্ট জব দেখুন":
                             threading.Thread(target=send_latest_jobs_to_user, args=(chat_id, dict(prefs)), daemon=True).start()
 
+                        elif text_lower == "/deadline" or text == "⏳ ডেডলাইন কাছাকাছি":
+                            threading.Thread(target=send_upcoming_deadline_jobs, args=(chat_id, dict(prefs)), daemon=True).start()
+
                         elif text_lower == "/stop" or text == "⏸️ অ্যালার্ট বন্ধ/চালু":
                             prefs["active"] = not prefs.get("active", True)
                             status_msg = "🟢 <b>অটো জব অ্যালার্ট চালু করা হয়েছে!</b>" if prefs["active"] else "🔴 <b>অটো জব অ্যালার্ট বন্ধ করা হয়েছে।</b> পুনরায় চালু করতে আবার এই বাটনে ক্লিক করুন।"
@@ -573,6 +712,11 @@ def poll_telegram():
                         if cb_data == "fetch_now":
                             requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery", data={"callback_query_id": cb_id, "text": "🔍 লেটেস্ট জব খোঁজা হচ্ছে..."}, timeout=10)
                             threading.Thread(target=send_latest_jobs_to_user, args=(chat_id, dict(prefs)), daemon=True).start()
+                            continue
+
+                        if cb_data == "fetch_deadline":
+                            requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery", data={"callback_query_id": cb_id, "text": "⏳ ডেডলাইন কাছাকাছি জব খোঁজা হচ্ছে..."}, timeout=10)
+                            threading.Thread(target=send_upcoming_deadline_jobs, args=(chat_id, dict(prefs)), daemon=True).start()
                             continue
 
                         if cb_data.startswith("toggle_cat:"):
