@@ -28,6 +28,12 @@ CATEGORIES = {
             "https://news.google.com/rss/search?q=" + urllib.parse.quote("সরকারি চাকরি সার্কুলার OR নিয়োগ বিজ্ঞপ্তি") + "&hl=bn&gl=BD&ceid=BD:bn"
         ]
     },
+    "private": {
+        "label": "🏢 বেসরকারি ও এনজিও চাকরি",
+        "feeds": [
+            "https://news.google.com/rss/search?q=" + urllib.parse.quote("বেসরকারি চাকরি OR কোম্পানি নিয়োগ বিজ্ঞপ্তি OR এনজিও চাকরি") + "&hl=bn&gl=BD&ceid=BD:bn"
+        ]
+    },
     "bank": {
         "label": "🏦 ব্যাংক জব",
         "feeds": [
@@ -56,7 +62,8 @@ HIGH_PRIORITY_KEYWORDS = [
     "দুদক", "acc", "দুর্নীতি দমন", "মন্ত্রণালয়", "মন্ত্রণালয়", "ministry", "অধিদপ্তর", "অধিদফতর",
     "রেলওয়ে", "রেলওয়ে", "railway", "ডাক বিভাগ", "lged", "স্থানীয় সরকার", "স্বাস্থ্য অধিদপ্তর",
     "বিজিবি", "bgb", "আনসার", "ফায়ার সার্ভিস", "সেনাবাহিনী", "নৌবাহিনী", "বিমান বাহিনী",
-    "কর অঞ্চল", "কাস্টমস", "আয়কর", "নির্বাচন কমিশন", "বিদ্যুৎ উন্নয়ন", "পেট্রোবাংলা", "ব্যাংক নিয়োগ"
+    "কর অঞ্চল", "কাস্টমস", "আয়কর", "নির্বাচন কমিশন", "বিদ্যুৎ উন্নয়ন", "পেট্রোবাংলা", "ব্যাংক নিয়োগ",
+    "ব্র্যাক", "brac", "আশা", "বসুন্ধরা", "প্রাণ", "আকিজ", "স্কয়ার", "স্কয়ার", "গ্রামীণফোন", "বিকাশ"
 ]
 
 IGNORED_DOMAINS = [
@@ -70,7 +77,6 @@ TRUSTED_APPLY_DOMAINS = [
     "career.", "apply.", "recruitment.", "erecruitment.", "jobs."
 ]
 
-# Render-এর জন্য ফ্রি ওয়েব সার্ভার (বট জাগিয়ে রাখতে)
 app = Flask(__name__)
 
 @app.route("/")
@@ -101,7 +107,7 @@ def save_json(filepath, data):
 
 def default_user_prefs():
     return {
-        "categories": ["govt", "bank", "teacher", "portal"],
+        "categories": ["govt", "private", "bank", "teacher", "portal"],
         "only_important": False,
         "sound": True
     }
@@ -117,6 +123,8 @@ def build_settings_keyboard(prefs):
 
     snd_status = "🔔 চালু" if prefs.get("sound", True) else "🔕 সাইলেন্ট"
     keyboard.append([{"text": f"নোটিফিকেশন সাউন্ড: {snd_status}", "callback_data": "toggle_snd"}])
+
+    keyboard.append([{"text": "🔍 এখনই লেটেস্ট জব দেখুন", "callback_data": "fetch_now"}])
     return {"inline_keyboard": keyboard}
 
 def send_telegram_message(chat_id, message, silent=False, reply_markup=None):
@@ -264,6 +272,81 @@ def extract_details(url):
         print(f"স্ক্র্যাপ সমস্যা ({url}): {e}")
     return valid_apply_link, pdf_link, vacancies, deadline
 
+def format_job_message(job):
+    safe_title = html.escape(job["title"])
+    header = f"🚨 🔥 <b>[গুরুত্বপূর্ণ ও বড় সার্কুলার]</b>\n<b>{job['cat_label']}</b>" if job["priority"] else f"<b>{job['cat_label']}</b>"
+    msg = f"{header}\n\n📌 {safe_title}\n"
+    if job["deadline"]:
+        msg += f"⏰ <b>আবেদনের শেষ তারিখ:</b> {html.escape(job['deadline'])}\n"
+    if job["vacancies"]:
+        msg += "\n👥 <b>পদের নাম ও পদসংখ্যা:</b>\n" + "\n".join(job["vacancies"]) + "\n"
+    if job["apply_link"]:
+        msg += f"\n✅ <a href='{job['apply_link']}'>সরাসরি আবেদন করুন (Verified Apply Link)</a>"
+    if job["pdf_link"]:
+        msg += f"\n📄 <a href='{job['pdf_link']}'>সার্কুলার PDF ডাউনলোড</a>"
+    msg += f"\n🔗 <a href='{job['link']}'>বিস্তারিত দেখুন</a>"
+    return msg
+
+def send_latest_jobs_to_user(chat_id, prefs):
+    """বাটনে ক্লিক করলে সাথে সাথে ইউজারের পছন্দের লেটেস্ট ৫টি জব পাঠায়"""
+    selected_cats = prefs.get("categories", [])
+    if not selected_cats:
+        send_telegram_message(chat_id, "⚠️ আপনি কোনো ক্যাটাগরি সিলেক্ট করেননি! উপরের বাটন থেকে অন্তত ১টি ক্যাটাগরি অন (✅) করুন।")
+        return
+
+    send_telegram_message(chat_id, "⏳ আপনার পছন্দের ক্যাটাগরি অনুযায়ী লেটেস্ট সার্কুলার খোঁজা হচ্ছে, কয়েক সেকেন্ড অপেক্ষা করুন...")
+    found_jobs = []
+
+    for cat_key in selected_cats:
+        cat_info = CATEGORIES.get(cat_key)
+        if not cat_info:
+            continue
+        for feed_url in cat_info["feeds"]:
+            try:
+                feed = feedparser.parse(feed_url)
+                for entry in feed.entries[:4]:
+                    link = entry.get("link", "").strip()
+                    title = entry.get("title", "নতুন সার্কুলার").strip()
+                    if not link:
+                        continue
+
+                    apply_link, pdf_link, vacancies, deadline = extract_details(link)
+                    high_priority = is_high_priority(title, vacancies)
+
+                    if prefs.get("only_important", False) and not high_priority:
+                        continue
+
+                    found_jobs.append({
+                        "cat_key": cat_key, "cat_label": cat_info["label"],
+                        "priority": high_priority, "title": title, "link": link,
+                        "apply_link": apply_link, "pdf_link": pdf_link,
+                        "vacancies": vacancies, "deadline": deadline
+                    })
+                    if len(found_jobs) >= 5:
+                        break
+            except Exception as e:
+                print(f"ইনস্ট্যান্ট ফেচ সমস্যা ({cat_key}): {e}")
+            if len(found_jobs) >= 5:
+                break
+        if len(found_jobs) >= 5:
+            break
+
+    if not found_jobs:
+        send_telegram_message(chat_id, "😔 এই মুহূর্তে আপনার ফিল্টার অনুযায়ী কোনো সার্কুলার পাওয়া যায়নি। 'শুধু বড় ও গুরুত্বপূর্ণ সার্কুলার' অপশনটি অফ করে অথবা আরও ক্যাটাগরি অন করে আবার চেষ্টা করুন।")
+        return
+
+    found_jobs.sort(key=lambda x: x["priority"], reverse=True)
+    for job in found_jobs[:5]:
+        send_telegram_message(chat_id, format_job_message(job), silent=False)
+        if job["pdf_link"] and job["pdf_link"].lower().endswith(".pdf"):
+            try:
+                p_res = scraper.get(job["pdf_link"], timeout=20)
+                if p_res.status_code == 200 and len(p_res.content) < 20 * 1024 * 1024:
+                    send_telegram_pdf(chat_id, p_res.content, job["title"], silent=True)
+            except Exception:
+                pass
+        time.sleep(1)
+
 def check_and_send_jobs():
     """প্রতি ৩ ঘণ্টা পর পর নতুন জব চেক করে ইউজারদের পাঠায়"""
     while True:
@@ -316,19 +399,7 @@ def check_and_send_jobs():
             users = store.get("users", {})
 
             for job in new_jobs:
-                safe_title = html.escape(job["title"])
-                header = f"🚨 🔥 <b>[গুরুত্বপূর্ণ ও বড় সার্কুলার]</b>\n<b>{job['cat_label']}</b>" if job["priority"] else f"<b>{job['cat_label']}</b>"
-                msg = f"{header}\n\n📌 {safe_title}\n"
-                if job["deadline"]:
-                    msg += f"⏰ <b>আবেদনের শেষ তারিখ:</b> {html.escape(job['deadline'])}\n"
-                if job["vacancies"]:
-                    msg += "\n👥 <b>পদের নাম ও পদসংখ্যা:</b>\n" + "\n".join(job["vacancies"]) + "\n"
-                if job["apply_link"]:
-                    msg += f"\n✅ <a href='{job['apply_link']}'>সরাসরি আবেদন করুন (Verified Apply Link)</a>"
-                if job["pdf_link"]:
-                    msg += f"\n📄 <a href='{job['pdf_link']}'>সার্কুলার PDF ডাউনলোড</a>"
-                msg += f"\n🔗 <a href='{job['link']}'>বিস্তারিত দেখুন</a>"
-
+                msg = format_job_message(job)
                 for chat_id, prefs in users.items():
                     if job["cat_key"] not in prefs.get("categories", []):
                         continue
@@ -345,7 +416,7 @@ def check_and_send_jobs():
         except Exception as e:
             print(f"জব লুপে সমস্যা: {e}")
 
-        time.sleep(3 * 3600)  # ৩ ঘণ্টা পর পর আবার চেক করবে
+        time.sleep(3 * 3600)
 
 def poll_telegram():
     """রিয়েল-টাইমে (১ সেকেন্ডের মধ্যে) /start ও বাটন ক্লিক রেসপন্স করে"""
@@ -387,8 +458,8 @@ def poll_telegram():
                         if text in ["/start", "/menu", "/settings"]:
                             welcome = (
                                 "👋 <b>BD Job Alert Bot-এ স্বাগতম!</b>\n\n"
-                                "নিচের বাটনগুলোতে ক্লিক করে আপনার পছন্দের চাকরির ক্যাটাগরি <b>অন (✅)</b> বা <b>অফ (❌)</b> করুন। "
-                                "আপনি শুধু সিলেক্ট করা ক্যাটাগরির আপডেটই পাবেন:"
+                                "নিচের বাটনগুলোতে ক্লিক করে আপনার পছন্দের যেকোনো ক্যাটাগরি যখন-তখন <b>অন (✅)</b> বা <b>অফ (❌)</b> করুন। "
+                                "যেকোনো সময় মেনু খুলতে /menu লিখুন:"
                             )
                             send_telegram_message(chat_id, welcome, reply_markup=build_settings_keyboard(users[chat_id]))
 
@@ -405,6 +476,11 @@ def poll_telegram():
                             users[chat_id] = default_user_prefs()
 
                         prefs = users[chat_id]
+                        if cb_data == "fetch_now":
+                            requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery", data={"callback_query_id": cb_id, "text": "🔍 লেটেস্ট জব খোঁজা হচ্ছে..."}, timeout=10)
+                            threading.Thread(target=send_latest_jobs_to_user, args=(chat_id, dict(prefs)), daemon=True).start()
+                            continue
+
                         if cb_data.startswith("toggle_cat:"):
                             cat = cb_data.split(":", 1)[1]
                             if cat in prefs["categories"]:
