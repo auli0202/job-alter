@@ -12,7 +12,6 @@ from bs4 import BeautifulSoup
 from flask import Flask
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-DEFAULT_CHAT_ID = str(os.environ.get("CHAT_ID", ""))
 SEEN_FILE = "seen_jobs.json"
 USERS_FILE = "users.json"
 
@@ -68,7 +67,6 @@ HIGH_PRIORITY_KEYWORDS = [
     "ব্র্যাক", "brac", "আশা", "বসুন্ধরা", "প্রাণ", "আকিজ", "স্কয়ার", "স্কয়ার", "গ্রামীণফোন", "বিকাশ"
 ]
 
-# সাধারণ নিউজ বাদ দেওয়ার জন্য কী-ওয়ার্ড
 NOISE_NEWS_KEYWORDS = [
     "জানালেন", "বললেন", "বদলি", "আন্দোলন", "মামলা", "রিট", "স্থগিত",
     "দাবি", "বিক্ষোভ", "কবে", "হতে পারে", "সিদ্ধান্ত", "বৈঠক", "ফলাফল", "রেজাল্ট"
@@ -115,15 +113,41 @@ def save_json(filepath, data):
 
 def default_user_prefs():
     return {
+        "active": True,
         "categories": ["govt", "private", "bank", "teacher", "portal"],
         "only_important": False,
         "sound": True
     }
 
+def set_bot_commands():
+    """টেলিগ্রামে স্থায়ী Menu বাটন সেট করে"""
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/setMyCommands"
+    commands = [
+        {"command": "start", "description": "বট শুরু করুন ও কন্ট্রোল মেনু খুলুন"},
+        {"command": "menu", "description": "ক্যাটাগরি ও নোটিফিকেশন সেটিংস"},
+        {"command": "latest", "description": "এখনই লেটেস্ট জব দেখুন"},
+        {"command": "stop", "description": "সব জব অ্যালার্ট বন্ধ/চালু করুন"}
+    ]
+    try:
+        requests.post(url, json={"commands": commands}, timeout=10)
+    except Exception as e:
+        print(f"কমান্ড সেট করতে সমস্যা: {e}")
+
+def main_reply_keyboard():
+    """চ্যাটের নিচে সবসময় দৃশ্যমান কন্ট্রোল বাটন"""
+    return {
+        "keyboard": [
+            [{"text": "⚙️ ক্যাটাগরি ও সেটিংস"}, {"text": "🔍 লেটেস্ট জব দেখুন"}],
+            [{"text": "⏸️ অ্যালার্ট বন্ধ/চালু"}]
+        ],
+        "resize_keyboard": True,
+        "is_persistent": True
+    }
+
 def build_settings_keyboard(prefs):
     keyboard = []
     for key, info in CATEGORIES.items():
-        status = "✅" if key in prefs["categories"] else "❌"
+        status = "✅" if key in prefs.get("categories", []) else "❌"
         keyboard.append([{"text": f"{status} {info['label']}", "callback_data": f"toggle_cat:{key}"}])
 
     imp_status = "✅" if prefs.get("only_important") else "❌"
@@ -131,6 +155,9 @@ def build_settings_keyboard(prefs):
 
     snd_status = "🔔 চালু" if prefs.get("sound", True) else "🔕 সাইলেন্ট"
     keyboard.append([{"text": f"নোটিফিকেশন সাউন্ড: {snd_status}", "callback_data": "toggle_snd"}])
+
+    act_status = "🟢 চালু আছে" if prefs.get("active", True) else "🔴 বন্ধ আছে"
+    keyboard.append([{"text": f"অটো জব অ্যালার্ট: {act_status}", "callback_data": "toggle_active"}])
 
     keyboard.append([{"text": "🔍 এখনই লেটেস্ট জব দেখুন", "callback_data": "fetch_now"}])
     return {"inline_keyboard": keyboard}
@@ -166,7 +193,6 @@ def send_telegram_pdf(chat_id, pdf_bytes, title, silent=True):
         print(f"PDF পাঠাতে সমস্যা ({chat_id}): {e}")
 
 def is_actual_circular(title, link):
-    """গুগল নিউজ থেকে অপ্রয়োজনীয় সাধারণ খবর বাদ দেয়"""
     if "news.google.com" not in link:
         return True
     t_lower = title.lower()
@@ -176,7 +202,6 @@ def is_actual_circular(title, link):
     return any(k in t_lower for k in must_have)
 
 def is_similar_title(title, existing_titles):
-    """একই বিষয়ের ডুপ্লিকেট নিউজ আটকায়"""
     words = set(re.findall(r"[\w\u0980-\u09FF]{3,}", title.lower()))
     if not words:
         return False
@@ -320,10 +345,9 @@ def format_job_message(job):
     return msg
 
 def send_latest_jobs_to_user(chat_id, prefs):
-    """প্রতিটি সিলেক্ট করা ক্যাটাগরি থেকে সমানভাবে সর্বোচ্চ ১০টি লেটেস্ট সার্কুলার পাঠায়"""
     selected_cats = prefs.get("categories", [])
     if not selected_cats:
-        send_telegram_message(chat_id, "⚠️ আপনি কোনো ক্যাটাগরি সিলেক্ট করেননি! উপরের বাটন থেকে অন্তত ১টি ক্যাটাগরি অন (✅) করুন।")
+        send_telegram_message(chat_id, "⚠️ আপনি কোনো ক্যাটাগরি সিলেক্ট করেননি! <b>⚙️ ক্যাটাগরি ও সেটিংস</b> থেকে অন্তত ১টি ক্যাটাগরি অন (✅) করুন।")
         return
 
     send_telegram_message(chat_id, "⏳ আপনার পছন্দের ক্যাটাগরি অনুযায়ী লেটেস্ট সার্কুলার খোঁজা হচ্ছে, কয়েক সেকেন্ড অপেক্ষা করুন...")
@@ -389,15 +413,17 @@ def send_latest_jobs_to_user(chat_id, prefs):
         time.sleep(1)
 
 def check_and_send_jobs():
-    """প্রতি ৩ ঘণ্টা পর পর নতুন জব চেক করে ইউজারদের পাঠায়"""
+    """প্রতি ৩ ঘণ্টা পর পর নতুন জব চেক করে শুধু অ্যাক্টিভ ইউজারদের পাঠায়"""
+    time.sleep(15)
     while True:
         try:
             seen = set(load_json(SEEN_FILE, []))
             store = load_json(USERS_FILE, {"last_update_id": 0, "users": {}})
             users = store.get("users", {})
-            if DEFAULT_CHAT_ID and DEFAULT_CHAT_ID not in users:
-                users[DEFAULT_CHAT_ID] = default_user_prefs()
-                save_json(USERS_FILE, store)
+
+            if not users:
+                time.sleep(60)
+                continue
 
             is_first_run = len(seen) == 0
             new_jobs = []
@@ -447,6 +473,8 @@ def check_and_send_jobs():
             for job in new_jobs:
                 msg = format_job_message(job)
                 for chat_id, prefs in users.items():
+                    if not prefs.get("active", True):
+                        continue
                     if job["cat_key"] not in prefs.get("categories", []):
                         continue
                     if prefs.get("only_important", False) and not job["priority"]:
@@ -466,11 +494,8 @@ def check_and_send_jobs():
 
 def poll_telegram():
     """রিয়েল-টাইমে (১ সেকেন্ডের মধ্যে) /start ও বাটন ক্লিক রেসপন্স করে"""
+    set_bot_commands()
     store = load_json(USERS_FILE, {"last_update_id": 0, "users": {}})
-    if DEFAULT_CHAT_ID and DEFAULT_CHAT_ID not in store["users"]:
-        store["users"][DEFAULT_CHAT_ID] = default_user_prefs()
-        save_json(USERS_FILE, store)
-
     offset = store.get("last_update_id", 0)
     print("টেলিগ্রাম লাইভ পোলিং চালু হয়েছে...")
 
@@ -495,19 +520,35 @@ def poll_telegram():
                     if "message" in update:
                         msg = update["message"]
                         chat_id = str(msg.get("chat", {}).get("id", ""))
-                        text = msg.get("text", "").strip().lower()
+                        text = msg.get("text", "").strip()
+                        text_lower = text.lower()
                         if not chat_id:
                             continue
                         if chat_id not in users:
                             users[chat_id] = default_user_prefs()
 
-                        if text in ["/start", "/menu", "/settings"]:
-                            welcome = (
-                                "👋 <b>BD Job Alert Bot-এ স্বাগতম!</b>\n\n"
-                                "নিচের বাটনগুলোতে ক্লিক করে আপনার পছন্দের যেকোনো ক্যাটাগরি যখন-তখন <b>অন (✅)</b> বা <b>অফ (❌)</b> করুন। "
-                                "যেকোনো সময় মেনু খুলতে /menu লিখুন:"
+                        prefs = users[chat_id]
+
+                        if text_lower in ["/start", "/menu", "/settings"] or text == "⚙️ ক্যাটাগরি ও সেটিংস":
+                            if text_lower == "/start":
+                                send_telegram_message(
+                                    chat_id,
+                                    "👋 <b>BD Job Alert Bot-এ স্বাগতম!</b>\nনিচের কন্ট্রোল বাটনগুলো দিয়ে আপনি যেকোনো সময় বট নিয়ন্ত্রণ করতে পারবেন।",
+                                    reply_markup=main_reply_keyboard()
+                                )
+                            send_telegram_message(
+                                chat_id,
+                                "⚙️ <b>আপনার পছন্দের ক্যাটাগরি ও নোটিফিকেশন সেট করুন:</b>",
+                                reply_markup=build_settings_keyboard(prefs)
                             )
-                            send_telegram_message(chat_id, welcome, reply_markup=build_settings_keyboard(users[chat_id]))
+
+                        elif text_lower == "/latest" or text == "🔍 লেটেস্ট জব দেখুন":
+                            threading.Thread(target=send_latest_jobs_to_user, args=(chat_id, dict(prefs)), daemon=True).start()
+
+                        elif text_lower == "/stop" or text == "⏸️ অ্যালার্ট বন্ধ/চালু":
+                            prefs["active"] = not prefs.get("active", True)
+                            status_msg = "🟢 <b>অটো জব অ্যালার্ট চালু করা হয়েছে!</b>" if prefs["active"] else "🔴 <b>অটো জব অ্যালার্ট বন্ধ করা হয়েছে।</b> পুনরায় চালু করতে আবার এই বাটনে ক্লিক করুন।"
+                            send_telegram_message(chat_id, status_msg, reply_markup=main_reply_keyboard())
 
                     elif "callback_query" in update:
                         cb = update["callback_query"]
@@ -537,6 +578,8 @@ def poll_telegram():
                             prefs["only_important"] = not prefs.get("only_important", False)
                         elif cb_data == "toggle_snd":
                             prefs["sound"] = not prefs.get("sound", True)
+                        elif cb_data == "toggle_active":
+                            prefs["active"] = not prefs.get("active", True)
 
                         requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery", data={"callback_query_id": cb_id, "text": "✅ আপডেট হয়েছে!"}, timeout=10)
                         if msg_id:
