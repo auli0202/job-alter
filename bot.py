@@ -138,7 +138,7 @@ def main_reply_keyboard():
     return {
         "keyboard": [
             [{"text": "⚙️ ক্যাটাগরি ও সেটিংস"}, {"text": "🔍 লেটেস্ট জব দেখুন"}],
-            [{"text": "⏸️ অ্যালার্ট বন্ধ/চালু"}]
+            [{"text": "⏸️ অ্যালার্ট বন্ধ/চালু"}, {"text": "❌ মেনু হাইড করুন"}]
         ],
         "resize_keyboard": True,
         "is_persistent": True
@@ -549,6 +549,13 @@ def poll_telegram():
                             prefs["active"] = not prefs.get("active", True)
                             status_msg = "🟢 <b>অটো জব অ্যালার্ট চালু করা হয়েছে!</b>" if prefs["active"] else "🔴 <b>অটো জব অ্যালার্ট বন্ধ করা হয়েছে।</b> পুনরায় চালু করতে আবার এই বাটনে ক্লিক করুন।"
                             send_telegram_message(chat_id, status_msg, reply_markup=main_reply_keyboard())
+
+                        elif text == "❌ মেনু হাইড করুন" or text_lower == "/hide":
+                            send_telegram_message(
+                                chat_id,
+                                "✅ নিচের মেনু বাটনগুলো হাইড করা হয়েছে। আবার ফিরিয়ে আনতে বাম পাশের নীল <b>Menu</b> বাটনে ক্লিক করে /start দিন।",
+                                reply_markup={"remove_keyboard": True}
+                            )
 
                     elif "callback_query" in update:
                         cb = update["callback_query"]
