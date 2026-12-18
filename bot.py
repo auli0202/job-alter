@@ -3,11 +3,13 @@ import re
 import html
 import json
 import time
+import threading
 import urllib.parse
 import requests
 import feedparser
 import cloudscraper
 from bs4 import BeautifulSoup
+from flask import Flask
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DEFAULT_CHAT_ID = str(os.environ.get("CHAT_ID", ""))
@@ -17,6 +19,7 @@ USERS_FILE = "users.json"
 scraper = cloudscraper.create_scraper(
     browser={"browser": "chrome", "platform": "windows", "desktop": True}
 )
+file_lock = threading.Lock()
 
 CATEGORIES = {
     "govt": {
@@ -67,18 +70,34 @@ TRUSTED_APPLY_DOMAINS = [
     "career.", "apply.", "recruitment.", "erecruitment.", "jobs."
 ]
 
+# Render-এর জন্য ফ্রি ওয়েব সার্ভার (বট জাগিয়ে রাখতে)
+app = Flask(__name__)
+
+@app.route("/")
+def home():
+    return "BD Job Alert Bot is running 24/7!"
+
+def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
+
 def bn_to_en_digits(text):
     return text.translate(str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789"))
 
 def load_json(filepath, default):
-    if os.path.exists(filepath):
-        with open(filepath, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return default
+    with file_lock:
+        if os.path.exists(filepath):
+            try:
+                with open(filepath, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return default
+        return default
 
 def save_json(filepath, data):
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    with file_lock:
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
 
 def default_user_prefs():
     return {
@@ -88,7 +107,6 @@ def default_user_prefs():
     }
 
 def build_settings_keyboard(prefs):
-    """ইউজারের পছন্দ সিলেক্ট করার ইনলাইন বাটন তৈরি করে"""
     keyboard = []
     for key, info in CATEGORIES.items():
         status = "✅" if key in prefs["categories"] else "❌"
@@ -99,7 +117,6 @@ def build_settings_keyboard(prefs):
 
     snd_status = "🔔 চালু" if prefs.get("sound", True) else "🔕 সাইলেন্ট"
     keyboard.append([{"text": f"নোটিফিকেশন সাউন্ড: {snd_status}", "callback_data": "toggle_snd"}])
-
     return {"inline_keyboard": keyboard}
 
 def send_telegram_message(chat_id, message, silent=False, reply_markup=None):
@@ -114,8 +131,7 @@ def send_telegram_message(chat_id, message, silent=False, reply_markup=None):
     if reply_markup:
         payload["reply_markup"] = json.dumps(reply_markup)
     try:
-        r = requests.post(url, data=payload, timeout=15)
-        r.raise_for_status()
+        requests.post(url, data=payload, timeout=15)
     except Exception as e:
         print(f"মেসেজ পাঠাতে সমস্যা ({chat_id}): {e}")
 
@@ -132,83 +148,6 @@ def send_telegram_pdf(chat_id, pdf_bytes, title, silent=True):
         requests.post(tg_url, data=data, files=files, timeout=30)
     except Exception as e:
         print(f"PDF পাঠাতে সমস্যা ({chat_id}): {e}")
-
-def process_updates(store):
-    """সব ইউজারের /start এবং বাটন ক্লিক প্রসেস করে users.json আপডেট করে"""
-    offset = store.get("last_update_id", 0)
-    users = store.setdefault("users", {})
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
-
-    try:
-        r = requests.get(url, params={"offset": offset + 1, "timeout": 5}, timeout=10)
-        data = r.json()
-        if not data.get("ok"):
-            return store
-
-        for update in data.get("result", []):
-            store["last_update_id"] = update["update_id"]
-
-            # ১. সাধারণ মেসেজ (/start বা /menu)
-            if "message" in update:
-                msg = update["message"]
-                chat_id = str(msg.get("chat", {}).get("id", ""))
-                text = msg.get("text", "").strip().lower()
-                if not chat_id:
-                    continue
-
-                if chat_id not in users:
-                    users[chat_id] = default_user_prefs()
-
-                if text in ["/start", "/menu", "/settings"]:
-                    welcome = (
-                        "👋 <b>BD Job Alert Bot-এ স্বাগতম!</b>\n\n"
-                        "নিচের বাটনগুলোতে ক্লিক করে আপনার পছন্দের চাকরির ক্যাটাগরি <b>অন (✅)</b> বা <b>অফ (❌)</b> করুন। "
-                        "আপনি শুধু সিলেক্ট করা ক্যাটাগরির আপডেটই পাবেন:"
-                    )
-                    send_telegram_message(chat_id, welcome, reply_markup=build_settings_keyboard(users[chat_id]))
-
-            # ২. ইনলাইন বাটনে ক্লিক করলে
-            elif "callback_query" in update:
-                cb = update["callback_query"]
-                cb_id = cb["id"]
-                cb_data = cb.get("data", "")
-                msg = cb.get("message", {})
-                chat_id = str(msg.get("chat", {}).get("id", ""))
-                msg_id = msg.get("message_id")
-
-                if not chat_id:
-                    continue
-                if chat_id not in users:
-                    users[chat_id] = default_user_prefs()
-
-                prefs = users[chat_id]
-                if cb_data.startswith("toggle_cat:"):
-                    cat = cb_data.split(":", 1)[1]
-                    if cat in prefs["categories"]:
-                        prefs["categories"].remove(cat)
-                    else:
-                        prefs["categories"].append(cat)
-                elif cb_data == "toggle_imp":
-                    prefs["only_important"] = not prefs.get("only_important", False)
-                elif cb_data == "toggle_snd":
-                    prefs["sound"] = not prefs.get("sound", True)
-
-                # বাটন ক্লিক কনফার্ম ও মেনু আপডেট
-                requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery", data={"callback_query_id": cb_id, "text": "✅ সেটিংস আপডেট হয়েছে!"}, timeout=10)
-                if msg_id:
-                    requests.post(
-                        f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
-                        data={
-                            "chat_id": chat_id,
-                            "message_id": msg_id,
-                            "reply_markup": json.dumps(build_settings_keyboard(prefs))
-                        },
-                        timeout=10
-                    )
-    except Exception as e:
-        print(f"আপডেট প্রসেস করতে সমস্যা: {e}")
-
-    return store
 
 def is_high_priority(title, vacancies):
     if any(k in title.lower() for k in HIGH_PRIORITY_KEYWORDS):
@@ -325,93 +264,172 @@ def extract_details(url):
         print(f"স্ক্র্যাপ সমস্যা ({url}): {e}")
     return valid_apply_link, pdf_link, vacancies, deadline
 
-def main():
-    seen = set(load_json(SEEN_FILE, []))
-    store = load_json(USERS_FILE, {"last_update_id": 0, "users": {}})
+def check_and_send_jobs():
+    """প্রতি ৩ ঘণ্টা পর পর নতুন জব চেক করে ইউজারদের পাঠায়"""
+    while True:
+        try:
+            seen = set(load_json(SEEN_FILE, []))
+            store = load_json(USERS_FILE, {"last_update_id": 0, "users": {}})
+            users = store.get("users", {})
+            if DEFAULT_CHAT_ID and DEFAULT_CHAT_ID not in users:
+                users[DEFAULT_CHAT_ID] = default_user_prefs()
+                save_json(USERS_FILE, store)
 
-    # ডিফল্ট অ্যাডমিন চ্যাট আইডি যুক্ত রাখা
+            is_first_run = len(seen) == 0
+            new_jobs = []
+
+            for cat_key, cat_info in CATEGORIES.items():
+                for feed_url in cat_info["feeds"]:
+                    try:
+                        feed = feedparser.parse(feed_url)
+                        entries = feed.entries[:2] if is_first_run else feed.entries[:8]
+                        for entry in entries:
+                            link = entry.get("link", "").strip()
+                            title = entry.get("title", "নতুন সার্কুলার").strip()
+                            if not link or link in seen:
+                                continue
+
+                            apply_link, pdf_link, vacancies, deadline = extract_details(link)
+                            high_priority = is_high_priority(title, vacancies)
+
+                            pdf_bytes = None
+                            if pdf_link and pdf_link.lower().endswith(".pdf"):
+                                try:
+                                    p_res = scraper.get(pdf_link, timeout=20)
+                                    if p_res.status_code == 200 and len(p_res.content) < 20 * 1024 * 1024:
+                                        pdf_bytes = p_res.content
+                                except Exception:
+                                    pass
+
+                            new_jobs.append({
+                                "cat_key": cat_key, "cat_label": cat_info["label"],
+                                "priority": high_priority, "title": title, "link": link,
+                                "apply_link": apply_link, "pdf_link": pdf_link,
+                                "pdf_bytes": pdf_bytes, "vacancies": vacancies, "deadline": deadline
+                            })
+                            seen.add(link)
+                    except Exception as e:
+                        print(f"{cat_key} ফিড সমস্যা: {e}")
+
+            new_jobs.sort(key=lambda x: x["priority"], reverse=True)
+            store = load_json(USERS_FILE, {"last_update_id": 0, "users": {}})
+            users = store.get("users", {})
+
+            for job in new_jobs:
+                safe_title = html.escape(job["title"])
+                header = f"🚨 🔥 <b>[গুরুত্বপূর্ণ ও বড় সার্কুলার]</b>\n<b>{job['cat_label']}</b>" if job["priority"] else f"<b>{job['cat_label']}</b>"
+                msg = f"{header}\n\n📌 {safe_title}\n"
+                if job["deadline"]:
+                    msg += f"⏰ <b>আবেদনের শেষ তারিখ:</b> {html.escape(job['deadline'])}\n"
+                if job["vacancies"]:
+                    msg += "\n👥 <b>পদের নাম ও পদসংখ্যা:</b>\n" + "\n".join(job["vacancies"]) + "\n"
+                if job["apply_link"]:
+                    msg += f"\n✅ <a href='{job['apply_link']}'>সরাসরি আবেদন করুন (Verified Apply Link)</a>"
+                if job["pdf_link"]:
+                    msg += f"\n📄 <a href='{job['pdf_link']}'>সার্কুলার PDF ডাউনলোড</a>"
+                msg += f"\n🔗 <a href='{job['link']}'>বিস্তারিত দেখুন</a>"
+
+                for chat_id, prefs in users.items():
+                    if job["cat_key"] not in prefs.get("categories", []):
+                        continue
+                    if prefs.get("only_important", False) and not job["priority"]:
+                        continue
+                    silent_mode = (not prefs.get("sound", True)) or (not job["priority"])
+                    send_telegram_message(chat_id, msg, silent=silent_mode)
+                    if job["pdf_bytes"]:
+                        send_telegram_pdf(chat_id, job["pdf_bytes"], job["title"], silent=True)
+                    time.sleep(0.5)
+
+            save_json(SEEN_FILE, list(seen)[-500:])
+            print(f"জব চেক সম্পন্ন। নতুন জব: {len(new_jobs)}")
+        except Exception as e:
+            print(f"জব লুপে সমস্যা: {e}")
+
+        time.sleep(3 * 3600)  # ৩ ঘণ্টা পর পর আবার চেক করবে
+
+def poll_telegram():
+    """রিয়েল-টাইমে (১ সেকেন্ডের মধ্যে) /start ও বাটন ক্লিক রেসপন্স করে"""
+    store = load_json(USERS_FILE, {"last_update_id": 0, "users": {}})
     if DEFAULT_CHAT_ID and DEFAULT_CHAT_ID not in store["users"]:
         store["users"][DEFAULT_CHAT_ID] = default_user_prefs()
+        save_json(USERS_FILE, store)
 
-    # ১. নতুন ইউজারদের /start ও বাটন ক্লিক প্রসেস করা
-    store = process_updates(store)
-    users = store["users"]
+    offset = store.get("last_update_id", 0)
+    print("টেলিগ্রাম লাইভ পোলিং চালু হয়েছে...")
 
-    is_first_run = len(seen) == 0
-    new_jobs = []
-
-    for cat_key, cat_info in CATEGORIES.items():
-        for feed_url in cat_info["feeds"]:
-            try:
-                feed = feedparser.parse(feed_url)
-                entries = feed.entries[:2] if is_first_run else feed.entries[:8]
-                for entry in entries:
-                    link = entry.get("link", "").strip()
-                    title = entry.get("title", "নতুন সার্কুলার").strip()
-                    if not link or link in seen:
-                        continue
-
-                    apply_link, pdf_link, vacancies, deadline = extract_details(link)
-                    high_priority = is_high_priority(title, vacancies)
-
-                    pdf_bytes = None
-                    if pdf_link and pdf_link.lower().endswith(".pdf"):
-                        try:
-                            p_res = scraper.get(pdf_link, timeout=20)
-                            if p_res.status_code == 200 and len(p_res.content) < 20 * 1024 * 1024:
-                                pdf_bytes = p_res.content
-                        except Exception:
-                            pass
-
-                    new_jobs.append({
-                        "cat_key": cat_key,
-                        "cat_label": cat_info["label"],
-                        "priority": high_priority,
-                        "title": title,
-                        "link": link,
-                        "apply_link": apply_link,
-                        "pdf_link": pdf_link,
-                        "pdf_bytes": pdf_bytes,
-                        "vacancies": vacancies,
-                        "deadline": deadline
-                    })
-                    seen.add(link)
-            except Exception as e:
-                print(f"{cat_key} ফিড সমস্যা: {e}")
-
-    new_jobs.sort(key=lambda x: x["priority"], reverse=True)
-
-    # ২. প্রতিটি ইউজারের পছন্দ অনুযায়ী আলাদাভাবে জব পাঠানো
-    for job in new_jobs:
-        safe_title = html.escape(job["title"])
-        header = f"🚨 🔥 <b>[গুরুত্বপূর্ণ ও বড় সার্কুলার]</b>\n<b>{job['cat_label']}</b>" if job["priority"] else f"<b>{job['cat_label']}</b>"
-
-        msg = f"{header}\n\n📌 {safe_title}\n"
-        if job["deadline"]:
-            msg += f"⏰ <b>আবেদনের শেষ তারিখ:</b> {html.escape(job['deadline'])}\n"
-        if job["vacancies"]:
-            msg += "\n👥 <b>পদের নাম ও পদসংখ্যা:</b>\n" + "\n".join(job["vacancies"]) + "\n"
-        if job["apply_link"]:
-            msg += f"\n✅ <a href='{job['apply_link']}'>সরাসরি আবেদন করুন (Verified Apply Link)</a>"
-        if job["pdf_link"]:
-            msg += f"\n📄 <a href='{job['pdf_link']}'>সার্কুলার PDF ডাউনলোড</a>"
-        msg += f"\n🔗 <a href='{job['link']}'>বিস্তারিত দেখুন</a>"
-
-        for chat_id, prefs in users.items():
-            if job["cat_key"] not in prefs.get("categories", []):
-                continue
-            if prefs.get("only_important", False) and not job["priority"]:
+    while True:
+        try:
+            url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+            r = requests.get(url, params={"offset": offset + 1, "timeout": 25}, timeout=30)
+            data = r.json()
+            if not data.get("ok"):
+                time.sleep(3)
                 continue
 
-            silent_mode = (not prefs.get("sound", True)) or (not job["priority"])
-            send_telegram_message(chat_id, msg, silent=silent_mode)
-            if job["pdf_bytes"]:
-                send_telegram_pdf(chat_id, job["pdf_bytes"], job["title"], silent=True)
-            time.sleep(0.5)
+            results = data.get("result", [])
+            if results:
+                store = load_json(USERS_FILE, {"last_update_id": offset, "users": {}})
+                users = store.setdefault("users", {})
 
-    save_json(SEEN_FILE, list(seen)[-500:])
-    save_json(USERS_FILE, store)
-    print(f"কাজ শেষ। মোট ইউজার: {len(users)}, নতুন জব: {len(new_jobs)}")
+                for update in results:
+                    offset = update["update_id"]
+                    store["last_update_id"] = offset
+
+                    if "message" in update:
+                        msg = update["message"]
+                        chat_id = str(msg.get("chat", {}).get("id", ""))
+                        text = msg.get("text", "").strip().lower()
+                        if not chat_id:
+                            continue
+                        if chat_id not in users:
+                            users[chat_id] = default_user_prefs()
+
+                        if text in ["/start", "/menu", "/settings"]:
+                            welcome = (
+                                "👋 <b>BD Job Alert Bot-এ স্বাগতম!</b>\n\n"
+                                "নিচের বাটনগুলোতে ক্লিক করে আপনার পছন্দের চাকরির ক্যাটাগরি <b>অন (✅)</b> বা <b>অফ (❌)</b> করুন। "
+                                "আপনি শুধু সিলেক্ট করা ক্যাটাগরির আপডেটই পাবেন:"
+                            )
+                            send_telegram_message(chat_id, welcome, reply_markup=build_settings_keyboard(users[chat_id]))
+
+                    elif "callback_query" in update:
+                        cb = update["callback_query"]
+                        cb_id = cb["id"]
+                        cb_data = cb.get("data", "")
+                        msg = cb.get("message", {})
+                        chat_id = str(msg.get("chat", {}).get("id", ""))
+                        msg_id = msg.get("message_id")
+                        if not chat_id:
+                            continue
+                        if chat_id not in users:
+                            users[chat_id] = default_user_prefs()
+
+                        prefs = users[chat_id]
+                        if cb_data.startswith("toggle_cat:"):
+                            cat = cb_data.split(":", 1)[1]
+                            if cat in prefs["categories"]:
+                                prefs["categories"].remove(cat)
+                            else:
+                                prefs["categories"].append(cat)
+                        elif cb_data == "toggle_imp":
+                            prefs["only_important"] = not prefs.get("only_important", False)
+                        elif cb_data == "toggle_snd":
+                            prefs["sound"] = not prefs.get("sound", True)
+
+                        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery", data={"callback_query_id": cb_id, "text": "✅ আপডেট হয়েছে!"}, timeout=10)
+                        if msg_id:
+                            requests.post(
+                                f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
+                                data={"chat_id": chat_id, "message_id": msg_id, "reply_markup": json.dumps(build_settings_keyboard(prefs))},
+                                timeout=10
+                            )
+
+                save_json(USERS_FILE, store)
+        except Exception as e:
+            print(f"পোলিং সমস্যা: {e}")
+            time.sleep(5)
 
 if __name__ == "__main__":
-    main()
+    threading.Thread(target=run_web, daemon=True).start()
+    threading.Thread(target=check_and_send_jobs, daemon=True).start()
+    poll_telegram()
